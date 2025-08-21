@@ -27,6 +27,7 @@ from fairseq.modules import (
 from fairseq.modules.checkpoint_activations import checkpoint_wrapper
 from fairseq.modules.quant_noise import quant_noise as apply_quant_noise_
 
+from tcomp_utils import tcompConfig, tcompOutput_Dec  # Added below by Hamidreza
 
 # rewrite name for backward compatibility in `make_generation_fast_`
 def module_name_fordropout(module_name: str) -> str:
@@ -185,7 +186,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
 
     def forward(
         self,
-        prev_output_tokens,
+        prev_output_tokens,  # (B,T)
         encoder_out: Optional[Dict[str, List[Tensor]]] = None,
         incremental_state: Optional[Dict[str, Dict[str, Optional[Tensor]]]] = None,
         features_only: bool = False,
@@ -194,6 +195,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         alignment_heads: Optional[int] = None,
         src_lengths: Optional[Any] = None,
         return_all_hiddens: bool = False,
+        tcomp_config: Optional[tcompConfig] = None,  # added by Hamidreza
     ):
         """
         Args:
@@ -221,6 +223,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
             full_context_alignment=full_context_alignment,
             alignment_layer=alignment_layer,
             alignment_heads=alignment_heads,
+            tcomp_config=tcomp_config,  # added by Hamidreza
         )
 
         if not features_only:
@@ -235,6 +238,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         full_context_alignment: bool = False,
         alignment_layer: Optional[int] = None,
         alignment_heads: Optional[int] = None,
+        tcomp_config: Optional[tcompConfig] = None,  # added by Hamidreza
     ):
         return self.extract_features_scriptable(
             prev_output_tokens,
@@ -243,6 +247,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
             full_context_alignment,
             alignment_layer,
             alignment_heads,
+            tcomp_config  # added by Hamidreza
         )
 
     """
@@ -259,6 +264,7 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         full_context_alignment: bool = False,
         alignment_layer: Optional[int] = None,
         alignment_heads: Optional[int] = None,
+        tcomp_config: Optional[tcompConfig] = None,  # added by Hamidreza
     ):
         """
         Similar to *forward* but only return features.
@@ -286,7 +292,10 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         enc: Optional[Tensor] = None
         padding_mask: Optional[Tensor] = None
         if encoder_out is not None and len(encoder_out["encoder_out"]) > 0:
-            enc = encoder_out["encoder_out"][0]
+            enc = encoder_out["encoder_out"][0]  # x^{L+1} , (S,B,D)
+            if tcomp_config:
+                encoder_final_output_attribution_vectors = encoder_out["tcomp_output"].encoder[0][1]  # x_{i<=k}^{L+1} , (B,S,S,D) , Added by Hamidreza
+                B, S, _, D = encoder_final_output_attribution_vectors.shape
         if encoder_out is not None and len(encoder_out["encoder_padding_mask"]) > 0:
             padding_mask = encoder_out["encoder_padding_mask"][0]
 
@@ -328,8 +337,24 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         if self.cross_self_attention or prev_output_tokens.eq(self.padding_idx).any():
             self_attn_padding_mask = prev_output_tokens.eq(self.padding_idx)
 
+        # ------------ Changed below by Hamidreza ------------
+        if tcomp_config and tcomp_config.output_dec_all_layers:
+            all_tcomp_outputs = tcompOutput_Dec(
+                self_attention=() if tcomp_config.output_dec_self_attention else None,
+                res1=() if tcomp_config.output_dec_res1 else None,
+                LN1=() if tcomp_config.output_dec_LN1 else None,
+                cross_attention=() if tcomp_config.output_dec_cross_attention else None,
+                res2=() if tcomp_config.output_dec_res2 else None,
+                LN2=() if tcomp_config.output_dec_LN2 else None,
+                FFN=() if tcomp_config.output_dec_FFN else None,
+                res3=() if tcomp_config.output_dec_res3 else None,
+                decoder=() if tcomp_config.output_dec_decoder else None,
+            )
+        else:
+            all_tcomp_outputs = None
+
         # decoder layers
-        attn: Optional[Tensor] = None
+        # attn: Optional[Tensor] = None
         inner_states: List[Optional[Tensor]] = [x]
         for idx, layer in enumerate(self.layers):
             if incremental_state is None and not full_context_alignment:
@@ -337,19 +362,44 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
             else:
                 self_attn_mask = None
 
-            x, layer_attn, _ = layer(
+            if tcomp_config and idx == 0:
+                T, B, D = x.shape
+                decoder_vectors_enc = torch.zeros(B,T,S,D).to(x.device)  # (B,T,S,D)
+                decoder_vectors_dec = torch.einsum("tk,btd->btkd", torch.eye(T).to(x.device), x.transpose(0,1))  # (B,T,T,D)
+
+            x, layer_attn, tcomp_output = layer(
                 x,
                 enc,
                 padding_mask,
                 incremental_state,
+                encoder_attributions=decoder_vectors_enc if tcomp_config else None,  # Added by Hamidreza
+                decoder_attributions=decoder_vectors_dec if tcomp_config else None,  # Added by Hamidreza
+                encoder_final_output_attribution_vectors=encoder_final_output_attribution_vectors if tcomp_config else None,  # Added by Hamidreza
                 self_attn_mask=self_attn_mask,
                 self_attn_padding_mask=self_attn_padding_mask,
                 need_attn=bool((idx == alignment_layer)),
                 need_head_weights=bool((idx == alignment_layer)),
+                tcomp_config=tcomp_config  # Added by Hamidreza
             )
             inner_states.append(x)
             if layer_attn is not None and idx == alignment_layer:
                 attn = layer_attn.float().to(x)
+
+            if tcomp_config:
+                decoder_vectors_enc = tcomp_output.decoder[0][0][1]    # y_{i<=e}^{l+1} , (B,T,S,D)
+                decoder_vectors_dec = tcomp_output.decoder[0][1][1]    # y_{i<=d}^{l+1} , (B,T,T,D)
+
+                if tcomp_config.output_dec_all_layers:
+                    all_tcomp_outputs.self_attention = all_tcomp_outputs.self_attention + tcomp_output.self_attention if tcomp_config.output_dec_self_attention else None
+                    all_tcomp_outputs.res1 = all_tcomp_outputs.res1 + tcomp_output.res1 if tcomp_config.output_dec_res1 else None
+                    all_tcomp_outputs.LN1 = all_tcomp_outputs.LN1 + tcomp_output.LN1 if tcomp_config.output_dec_LN1 else None
+                    all_tcomp_outputs.cross_attention = all_tcomp_outputs.cross_attention + tcomp_output.dec_cross_attention if tcomp_config.output_dec_cross_attention else None
+                    all_tcomp_outputs.res2 = all_tcomp_outputs.res2 + tcomp_output.res2 if tcomp_config.output_dec_res2 else None
+                    all_tcomp_outputs.LN2 = all_tcomp_outputs.LN2 + tcomp_output.LN2 if tcomp_config.output_dec_LN2 else None
+                    all_tcomp_outputs.FFN = all_tcomp_outputs.FFN + tcomp_output.FFN if tcomp_config.output_dec_FFN else None
+                    all_tcomp_outputs.res3 = all_tcomp_outputs.res3 + tcomp_output.res3 if tcomp_config.output_dec_res3 else None
+                    all_tcomp_outputs.decoder = all_tcomp_outputs.decoder + tcomp_output.decoder if tcomp_config.output_dec_decoder else None
+        # ------------ Changed above by Hamidreza ------------
 
         if attn is not None:
             if alignment_heads is not None:
@@ -367,7 +417,11 @@ class TransformerDecoderBase(FairseqIncrementalDecoder):
         if self.project_out_dim is not None:
             x = self.project_out_dim(x)
 
-        return x, {"attn": [attn], "inner_states": inner_states}
+        return x, {"attn": [attn], 
+                   "inner_states": inner_states, 
+                    "tcomp_output": tcomp_output if tcomp_config else None,  # Added by Hamidreza
+                    "all_tcomp_outputs": all_tcomp_outputs  # Added by Hamidreza
+                   }
 
     def output_layer(self, features):
         """Project features to the vocabulary size."""

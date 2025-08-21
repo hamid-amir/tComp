@@ -25,6 +25,7 @@ from fairseq.modules import (
 from fairseq.modules.checkpoint_activations import checkpoint_wrapper
 from fairseq.modules.quant_noise import quant_noise as apply_quant_noise_
 
+from tcomp_utils import tcompConfig, tcompOutput_Enc  # Added below by Hamidreza
 
 # rewrite name for backward compatibility in `make_generation_fast_`
 def module_name_fordropout(module_name: str) -> str:
@@ -134,10 +135,11 @@ class TransformerEncoderBase(FairseqEncoder):
 
     def forward(
         self,
-        src_tokens,
-        src_lengths: Optional[torch.Tensor] = None,
+        src_tokens,  # (B,S)
+        src_lengths: Optional[torch.Tensor] = None,  # (B)
         return_all_hiddens: bool = False,
         token_embeddings: Optional[torch.Tensor] = None,
+        tcomp_config: Optional[tcompConfig] = None,  # added by Hamidreza
     ):
         """
         Args:
@@ -163,7 +165,7 @@ class TransformerEncoderBase(FairseqEncoder):
                   Only populated if *return_all_hiddens* is True.
         """
         return self.forward_scriptable(
-            src_tokens, src_lengths, return_all_hiddens, token_embeddings
+            src_tokens, src_lengths, return_all_hiddens, token_embeddings, tcomp_config
         )
 
     # TorchScript doesn't support super() method so that the scriptable Subclass
@@ -176,6 +178,7 @@ class TransformerEncoderBase(FairseqEncoder):
         src_lengths: Optional[torch.Tensor] = None,
         return_all_hiddens: bool = False,
         token_embeddings: Optional[torch.Tensor] = None,
+        tcomp_config: Optional[tcompConfig] = None,  # added by Hamidreza
     ):
         """
         Args:
@@ -222,25 +225,60 @@ class TransformerEncoderBase(FairseqEncoder):
         encoder_states = []
         fc_results = []
 
+        # ------------ Changed below by Hamidreza ------------
+        encoder_vectors = None
+        if tcomp_config and tcomp_config.output_enc_all_layers:
+            all_tcomp_outputs = tcompOutput_Enc(
+                attention=() if tcomp_config.output_enc_attention else None,
+                res1=() if tcomp_config.output_enc_res1 else None,
+                LN1=() if tcomp_config.output_enc_LN1 else None,
+                FFN=() if tcomp_config.output_enc_FFN else None,
+                res2=() if tcomp_config.output_enc_res2 else None,
+                encoder=() if tcomp_config.output_enc_encoder else None,
+            )
+        else:
+            all_tcomp_outputs = None
+
         if return_all_hiddens:
             encoder_states.append(x)
 
         # encoder layers
-        for layer in self.layers:
+        for idx, layer in enumerate(self.layers):
+            if tcomp_config and idx == 0:
+                B, S, D = x.transpose(0,1).shape
+                encoder_vectors = torch.einsum("sk,bsd->bskd", torch.eye(S).to(x.device), x.transpose(0,1))  # (B,S,S,D)
+
             lr = layer(
-                x, encoder_padding_mask=encoder_padding_mask if has_pads else None
+                x, 
+                attribution_vectors=encoder_vectors, 
+                encoder_padding_mask=encoder_padding_mask if has_pads else None, 
+                tcomp_config=tcomp_config
             )
 
-            if isinstance(lr, tuple) and len(lr) == 2:
-                x, fc_result = lr
+            if tcomp_config is None:
+                if isinstance(lr, tuple) and len(lr) == 2:
+                    x, fc_result = lr
+                else:
+                    x = lr
+                    fc_result = None
             else:
-                x = lr
+                x, tcomp_output = lr
+                encoder_vectors = tcomp_output.encoder[0][1]    # x_{i<=k}^{l+1} , (B,S,S,D)
                 fc_result = None
 
             if return_all_hiddens and not torch.jit.is_scripting():
                 assert encoder_states is not None
                 encoder_states.append(x)
                 fc_results.append(fc_result)
+
+                if tcomp_config.output_enc_all_layers:
+                    all_tcomp_outputs.attention = all_tcomp_outputs.attention + tcomp_output.attention if tcomp_config.output_enc_attention else None
+                    all_tcomp_outputs.res1 = all_tcomp_outputs.res1 + tcomp_output.res1 if tcomp_config.output_enc_res1 else None
+                    all_tcomp_outputs.LN1 = all_tcomp_outputs.LN1 + tcomp_output.LN1 if tcomp_config.output_enc_LN1 else None
+                    all_tcomp_outputs.FFN = all_tcomp_outputs.FFN + tcomp_output.FFN if tcomp_config.output_enc_FFN else None
+                    all_tcomp_outputs.res2 = all_tcomp_outputs.res2 + tcomp_output.res2 if tcomp_config.output_enc_res2 else None
+                    all_tcomp_outputs.encoder = all_tcomp_outputs.encoder + tcomp_output.encoder if tcomp_config.output_enc_encoder else None
+            # ------------ Changed above by Hamidreza ------------
 
         if self.layer_norm is not None:
             x = self.layer_norm(x)
@@ -263,6 +301,8 @@ class TransformerEncoderBase(FairseqEncoder):
             "fc_results": fc_results,  # List[T x B x C]
             "src_tokens": [],
             "src_lengths": [src_lengths],
+            "tcomp_output": tcomp_output if tcomp_config else None,  # Added by Hamidreza
+            "all_tcomp_outputs": all_tcomp_outputs  # Added by Hamidreza
         }
 
     @torch.jit.export

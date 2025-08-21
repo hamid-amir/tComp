@@ -24,6 +24,11 @@ from fairseq.modules.fairseq_dropout import FairseqDropout
 from fairseq.modules.quant_noise import quant_noise
 from fairseq.models.fairseq_incremental_decoder import FairseqIncrementalDecoder
 
+import sys, os
+project_root = os.path.abspath(os.path.join(__file__, "../../../.."))
+sys.path.insert(0, project_root)
+print(sys.path)
+from tcomp_utils import tcompConfig  # Added below by Hamidreza
 
 # TODO: move this into xformers?
 # TODO: uint8 input type should just output a bool
@@ -77,6 +82,7 @@ class MultiheadAttention(FairseqIncrementalDecoder):
         add_bias_kv=False,
         add_zero_attn=False,
         self_attention=False,
+        is_decoder=False,  # Added by Hamidreza
         encoder_decoder_attention=False,
         dictionary=None,
         q_noise=0.0,
@@ -114,6 +120,7 @@ class MultiheadAttention(FairseqIncrementalDecoder):
         self.scaling = self.head_dim**-0.5
 
         self.self_attention = self_attention
+        self.is_decoder = is_decoder
         self.encoder_decoder_attention = encoder_decoder_attention
 
         assert not self.self_attention or self.qkv_same_dim, (
@@ -466,18 +473,101 @@ class MultiheadAttention(FairseqIncrementalDecoder):
         # TODO: support returning attention weights if needed.
         return y, None
 
+    # ------------ Added below by Hamidreza ------------
+    def transpose_for_scores_for_decomposed(self, x):
+        # x: (B, N, N, H*V) where H*V=D
+        new_x_shape = x.size()[:-1] + (self.num_heads, self.embed_dim//self.num_heads)
+        # x: (B, N, N, H, V)
+        x = x.view(new_x_shape)
+        # x: (B, H, N, N, V)
+        return x.permute(0, 3, 1, 2, 4)
+    
+
+    def bias_decomposer(self, bias, attribution_vectors, bias_decomp_type="absdot"):
+        # Decomposes the input bias based on similarity to the attribution vectors
+        # Args:
+        #   bias: a bias vector (D)
+        #   attribution_vectors: the attribution vectors from token j to i (b, i, j, all_head_size) , (B,S|T,S,D)
+
+        if bias_decomp_type == "absdot":
+            weights = torch.abs(torch.einsum("bskd,d->bsk", attribution_vectors, bias))  # (B,N,N)
+        # elif bias_decomp_type == "abssim":
+        #     weights = torch.abs(torch.nn.functional.cosine_similarity(attribution_vectors, bias, dim=-1))
+        #     weights = (torch.norm(attribution_vectors, dim=-1) != 0) * weights
+        # elif bias_decomp_type == "norm":
+        #     weights = torch.norm(attribution_vectors, dim=-1)
+        # elif bias_decomp_type == "equal":
+        #     weights = (torch.norm(attribution_vectors, dim=-1) != 0) * 1.0
+        # elif bias_decomp_type == "cls":
+        #     weights = torch.zeros(attribution_vectors.shape[:-1], device=attribution_vectors.device)
+        #     weights[:,:,0] = 1.0
+        # elif bias_decomp_type == "dot":
+        #     weights = torch.einsum("bskd,d->bsk", attribution_vectors, bias)
+        # elif bias_decomp_type == "biastoken":
+        #     attrib_shape = attribution_vectors.shape
+        #     if attrib_shape[1] == attrib_shape[2]:
+        #         attribution_vectors = torch.concat([attribution_vectors, torch.zeros((attrib_shape[0], attrib_shape[1], 1, attrib_shape[3]), device=attribution_vectors.device)], dim=-2)
+        #     attribution_vectors[:,:,-1] = attribution_vectors[:,:,-1] + bias
+        #     return attribution_vectors
+
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-12)  # (B,N,N)
+        weighted_bias = torch.matmul(weights.unsqueeze(dim=-1), bias.unsqueeze(dim=0))  # (B,N,N,1) * (1,D) -> (B,N,N,D)
+        return attribution_vectors + weighted_bias  # (B,N,N,D)
+    
+
+    def bias_decomposer2(self, bias, attribution_vectors_enc, attribution_vectors_dec, bias_decomp_type="absdot"):
+        # Decomposes the input bias based on similarity to the attribution vectors
+        # Args:
+        #   bias: a bias vector (D)
+        #   attribution_vectors_enc: (B,T,S,D)
+        #   attribution_vectors_dec: (B,T,T,D)
+
+        if bias_decomp_type == "absdot":
+            weights_enc = torch.abs(torch.einsum("btsd,d->bts", attribution_vectors_enc, bias))  # (B,T,S)
+            weights_dec = torch.abs(torch.einsum("btkd,d->btk", attribution_vectors_dec, bias))  # (B,T,T)
+        # elif bias_decomp_type == "abssim":
+        #     weights = torch.abs(torch.nn.functional.cosine_similarity(attribution_vectors, bias, dim=-1))
+        #     weights = (torch.norm(attribution_vectors, dim=-1) != 0) * weights
+        # elif bias_decomp_type == "norm":
+        #     weights = torch.norm(attribution_vectors, dim=-1)
+        # elif bias_decomp_type == "equal":
+        #     weights = (torch.norm(attribution_vectors, dim=-1) != 0) * 1.0
+        # elif bias_decomp_type == "cls":
+        #     weights = torch.zeros(attribution_vectors.shape[:-1], device=attribution_vectors.device)
+        #     weights[:,:,0] = 1.0
+        # elif bias_decomp_type == "dot":
+        #     weights = torch.einsum("bskd,d->bsk", attribution_vectors, bias)
+        # elif bias_decomp_type == "biastoken":
+        #     attrib_shape = attribution_vectors.shape
+        #     if attrib_shape[1] == attrib_shape[2]:
+        #         attribution_vectors = torch.concat([attribution_vectors, torch.zeros((attrib_shape[0], attrib_shape[1], 1, attrib_shape[3]), device=attribution_vectors.device)], dim=-2)
+        #     attribution_vectors[:,:,-1] = attribution_vectors[:,:,-1] + bias
+        #     return attribution_vectors
+
+        weights_enc = weights_enc / ((weights_enc.sum(dim=-1, keepdim=True) + 1e-12) + (weights_dec.sum(dim=-1, keepdim=True) + 1e-12))   # (B,T,S)
+        weights_dec = weights_dec / ((weights_enc.sum(dim=-1, keepdim=True) + 1e-12) + (weights_dec.sum(dim=-1, keepdim=True) + 1e-12))   # (B,T,T)
+        weighted_bias_enc = torch.matmul(weights_enc.unsqueeze(dim=-1), bias.unsqueeze(dim=0))  # (B,T,S,1) * (1,D) -> (B,T,S,D)
+        weighted_bias_dec = torch.matmul(weights_dec.unsqueeze(dim=-1), bias.unsqueeze(dim=0))  # (B,T,T,1) * (1,D) -> (B,T,T,D)
+        return attribution_vectors_enc + weighted_bias_enc , attribution_vectors_dec + weighted_bias_dec  # (B,T,S,D) , (B,T,T,D)
+    # ------------ Added above by Hamidreza ------------
+    
     def forward(
         self,
-        query: Tensor,
-        key: Optional[Tensor],
-        value: Optional[Tensor],
+        query: Tensor,  # (S|T,B,D)
+        key: Optional[Tensor],  # (S|T,B,D)
+        value: Optional[Tensor],  # (S|T,B,D)
+        attribution_vectors: Optional[torch.FloatTensor] = None,   # x_{i<=k}^{l} , (B,S,S,D) , Added by Hamidreza , Just for the encoder layers
+        encoder_attributions: Optional[torch.FloatTensor] = None,  # y_{i<=e}^{l} , (B,T,S,D) , Added by Hamidreza , Just for the decoder self att modules
+        decoder_attributions: Optional[torch.FloatTensor] = None,  # y_{i<=d}^{l} , (B,T,T,D) , Added by Hamidreza , Just for the decoder self att modules
+        encoder_final_output_attribution_vectors: Optional[torch.FloatTensor] = None,   # x_{i<=k}^{L+1} , (B,S,S,D) , Added by Hamidreza , Just for the decoder cross att modules
         key_padding_mask: Optional[Tensor] = None,
         incremental_state: Optional[Dict[str, Dict[str, Optional[Tensor]]]] = None,
         need_weights: bool = True,
-        static_kv: bool = False,
+        static_kv: bool = False,  # self-attention -> False , cross-attention -> True
         attn_mask: Optional[Tensor] = None,
         before_softmax: bool = False,
         need_head_weights: bool = False,
+        tcomp_config: Optional[tcompConfig] = None, # Added by Hamidreza
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Input shape: Time x Batch x Channel
 
@@ -495,6 +585,18 @@ class MultiheadAttention(FairseqIncrementalDecoder):
             need_head_weights (bool, optional): return the attention
                 weights for each head. Implies *need_weights*. Default:
                 return the average attention weights over all heads.
+            -------------------- Added below by Hamidreza --------------------
+            if encoder self attention:
+                query, key, value = x
+                encoder_attributions is not None
+            if decoder self attention:
+                query, key, value = y
+                encoder_attributions is not None
+                decoder_attributions is not None
+            if decoder cross attention:
+                query = y, key, value = encoder_out
+                encoder_attributions is not None
+            -------------------- Added above by Hamidreza --------------------
         """
         if need_head_weights:
             need_weights = True
@@ -527,6 +629,7 @@ class MultiheadAttention(FairseqIncrementalDecoder):
             # Since pruning will break the dimension check and it is not easy to modify the pytorch API,
             # it is preferred to bypass the pytorch MHA when we need to skip embed_dim_check
             and not self.skip_embed_dim_check
+            and False  # Added by Hamidreza
         ):
             assert key is not None and value is not None
 
@@ -779,6 +882,53 @@ class MultiheadAttention(FairseqIncrementalDecoder):
             if not need_head_weights:
                 # average attention weights over heads
                 attn_weights = attn_weights.mean(dim=0)
+
+        # ------------ Added below by Hamidreza ------------
+        if tcomp_config:
+            headmixing_weight = self.out_proj.weight.view(self.embed_dim, self.num_heads, self.head_dim)  # W^o (D,D) -> (D,H,V) where H*V=D
+            accumulated_bias = torch.matmul(self.out_proj.weight, self.v_proj.bias) + self.out_proj.bias  # W^o * b^v + b^o  , (D)
+            summed_weighted_layer, summed_weighted_layer_enc, summed_weighted_layer_dec, summed_weighted_layer_enc_dec = None, None, None, None
+            
+            if not self.is_decoder:  # encoder self attention
+                if attribution_vectors is not None:
+                    decomposed_value_layer_enc = torch.einsum("bijd,vd->bijv", attribution_vectors, self.v_proj.weight)  # (B,S,S,D) * (D,D) = (B,S,S,D)
+                    decomposed_value_layer_enc = self.transpose_for_scores_for_decomposed(decomposed_value_layer_enc)     # (B,S,S,D) -> (B,H,S,S,V)
+                    transformed_layer = torch.einsum("bhsqv,dhv->bhsqd", decomposed_value_layer_enc, headmixing_weight)  # (B,H,S,S,V) * (D,H,V) -> (B,H,S,S,D)
+                    weighted_layer = torch.einsum("bhks,bhsqd->bhkqd", attn_probs.view(bsz,self.num_heads,tgt_len,src_len), transformed_layer)  # (B,H,S,S) * (B,H,S,S,D) -> (B,H,S,S,D)
+                    summed_weighted_layer = weighted_layer.sum(dim=1)  # sum over heads   (B,S,S,D) , z_{i<=k}{NoBias}^l
+                    summed_weighted_layer = self.bias_decomposer(accumulated_bias, summed_weighted_layer)  # (B,S,S,D) , z_{i<=k}^l
+
+            elif self.is_decoder and self.self_attention:  # decoder self attention
+                if encoder_attributions is not None and decoder_attributions is not None:
+                    decomposed_value_layer_enc = torch.einsum("bijd,vd->bijv", encoder_attributions, self.v_proj.weight)  # (B,T,S,D) * (D,D) = (B,T,S,D)
+                    decomposed_value_layer_enc = self.transpose_for_scores_for_decomposed(decomposed_value_layer_enc)     # (B,T,S,D) -> (B,H,T,S,V)
+                    transformed_layer_enc = torch.einsum("bhtsv,dhv->bhtsd", decomposed_value_layer_enc, headmixing_weight)  # (B,H,T,S,V) * (D,H,V) -> (B,H,T,S,D)
+                    weighted_layer_enc = torch.einsum("bhtk,bhksd->bhtsd", attn_probs.view(bsz,self.num_heads,tgt_len,src_len), transformed_layer_enc)  # (B,H,T,T) * (B,H,T,S,D) -> (B,H,T,S,D)
+                    summed_weighted_layer_enc = weighted_layer_enc.sum(dim=1)  # sum over heads  (B,T,S,D) , z_{s}{i<=e}{NoBias}^l
+                
+                    decomposed_value_layer_dec = torch.einsum("bijd,vd->bijv", decoder_attributions, self.v_proj.weight)  # (B,T,T,D) * (D,D) = (B,T,T,D)
+                    decomposed_value_layer_dec = self.transpose_for_scores_for_decomposed(decomposed_value_layer_dec)     # (B,T,T,D) -> (B,H,T,T,V)
+                    transformed_layer_dec = torch.einsum("bhktv,dhv->bhktd", decomposed_value_layer_dec, headmixing_weight)  # (B,H,T,T,V) * (D,H,V) -> (B,H,T,T,D)
+                    weighted_layer_dec = torch.einsum("bhtk,bhkqd->bhtqd", attn_probs.view(bsz,self.num_heads,tgt_len,src_len), transformed_layer_dec)  # (B,H,T,T) * (B,H,T,T,D) -> (B,H,T,T,D)
+                    summed_weighted_layer_dec = weighted_layer_dec.sum(dim=1)  # sum over heads  (B,T,T,D) , z_{s}{i<=d}{NoBias}^l         
+                    
+                    summed_weighted_layer_enc, summed_weighted_layer_dec = self.bias_decomposer2(accumulated_bias, summed_weighted_layer_enc, 
+                                                                        summed_weighted_layer_dec)  # (B,T,S,D) , z_{s}{i<=e}^l , (B,T,T,D) , z_{s}{i<=d}^l   
+            
+            elif self.encoder_decoder_attention:  # decoder cross attention
+                if encoder_final_output_attribution_vectors is not None:
+                    decomposed_value_layer_enc_dec = torch.einsum("bijd,vd->bijv", encoder_final_output_attribution_vectors, self.v_proj.weight)  # (B,S,S,D) * (D,D) = (B,S,S,D)
+                    decomposed_value_layer_enc_dec = self.transpose_for_scores_for_decomposed(decomposed_value_layer_enc_dec)     # (B,S,S,D) -> (B,H,S,S,V)
+                    transformed_layer_enc_dec = torch.einsum("bhsqv,dhv->bhsqd", decomposed_value_layer_enc_dec, headmixing_weight)  # (B,H,S,S,V) * (D,H,V) -> (B,H,S,S,D) 
+                    weighted_layer_enc_dec = torch.einsum("bhts,bhsqd->bhtqd", attn_probs.view(bsz,self.num_heads,tgt_len,src_len), transformed_layer_enc_dec)  # (B,H,T,S) * (B,H,S,S,D) -> (B,H,T,S,D)
+                    summed_weighted_layer_enc_dec = weighted_layer_enc_dec.sum(dim=1)  # sum over heads  (B,T,S,D) , z_{c}{i<=e}{NoBias}^l
+                    summed_weighted_layer_enc_dec = self.bias_decomposer(accumulated_bias, summed_weighted_layer_enc_dec)  # (B,T,S,D) , z_{c}{i<=e}^l
+
+            # attn_weights would be not None only in the last layer of the decoder MHA_{c}
+            outputs = (attn, attn_weights, summed_weighted_layer, summed_weighted_layer_enc, summed_weighted_layer_dec, summed_weighted_layer_enc_dec)
+            # (S|T,B,D) , None | (H,B,T,S) , (B,S,S,D)  , (B,T,S,D) , (B,T,T,D) , (B,T,S,D)
+            return outputs
+        # ------------ Added above by Hamidreza ------------
 
         return attn, attn_weights
 

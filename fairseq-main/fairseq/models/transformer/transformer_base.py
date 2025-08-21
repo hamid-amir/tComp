@@ -21,6 +21,7 @@ from fairseq.models.transformer import (
     TransformerEncoderBase,
 )
 
+from tcomp_utils import tcompConfig  # Added below by Hamidreza
 
 logger = logging.getLogger(__name__)
 
@@ -144,13 +145,14 @@ class TransformerModelBase(FairseqEncoderDecoderModel):
     # Current workaround is to add union of all arguments in child classes.
     def forward(
         self,
-        src_tokens,
-        src_lengths,
-        prev_output_tokens,
+        src_tokens,  # (B,S)
+        src_lengths, # (B)
+        prev_output_tokens,  # (B,T)
         return_all_hiddens: bool = True,
         features_only: bool = False,
         alignment_layer: Optional[int] = None,
         alignment_heads: Optional[int] = None,
+        tcomp_config: Optional[tcompConfig] = None,  # added by Hamidreza
     ):
         """
         Run the forward pass for an encoder-decoder model.
@@ -159,7 +161,7 @@ class TransformerModelBase(FairseqEncoderDecoderModel):
         which are not supported by TorchScript.
         """
         encoder_out = self.encoder(
-            src_tokens, src_lengths=src_lengths, return_all_hiddens=return_all_hiddens
+            src_tokens, src_lengths=src_lengths, return_all_hiddens=return_all_hiddens, tcomp_config=tcomp_config  # changed by Hamidreza
         )
         decoder_out = self.decoder(
             prev_output_tokens,
@@ -169,8 +171,15 @@ class TransformerModelBase(FairseqEncoderDecoderModel):
             alignment_heads=alignment_heads,
             src_lengths=src_lengths,
             return_all_hiddens=return_all_hiddens,
+            tcomp_config=tcomp_config  # added by Hamidreza
         )
-        return decoder_out
+
+        # ------------ Added below by Hamidreza ------------
+        if tcomp_config is None:
+            return decoder_out
+        else:
+            return encoder_out, decoder_out
+        # ------------ Added above by Hamidreza ------------
 
     # Since get_normalized_probs is in the Fairseq Model which is not scriptable,
     # I rewrite the get_normalized_probs from Base Class to call the
